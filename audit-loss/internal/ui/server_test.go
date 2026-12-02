@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -14,18 +15,18 @@ import (
 
 func TestLabelsNameThePlace(t *testing.T) {
 	rr := httptest.NewRecorder()
-	(&Server{}).Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/", nil))
+	(&Server{}).Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/static/app.js", nil))
 	body := rr.Body.String()
 	faults := []string{"malformed_json", "missing_attrs", "bad_timestamp", "oversize", "duplicate_id", "connection_reset", "bad_signature", "bad_in_batch", "stall", "slow"}
 	for _, fault := range faults {
 		if !bytes.Contains([]byte(body), []byte(faultLabel(fault))) {
-			t.Fatalf("page missing fault label %s", faultLabel(fault))
+			t.Fatalf("script missing fault label %s", faultLabel(fault))
 		}
 	}
 	actions := []string{"kill-main", "stop-main", "start-main", "kill-secondary", "stop-secondary", "start-secondary", "blackhole-main", "blackhole-secondary", "clear-faults", "low-bandwidth-main", "low-bandwidth-secondary", "low-bandwidth-sink", "restart-sidecar"}
 	for _, action := range actions {
 		if !bytes.Contains([]byte(body), []byte(actionLabel(action))) {
-			t.Fatalf("page missing action label %s", actionLabel(action))
+			t.Fatalf("script missing action label %s", actionLabel(action))
 		}
 	}
 	got := describe(
@@ -43,10 +44,59 @@ func TestPageListsScenarioButtons(t *testing.T) {
 	rr := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/", nil))
 	body := rr.Body.String()
-	for _, label := range []string{"Audit log demo", "Delivery", "Failover", "Loss", "Missing sequences", "Via main", "Every Nth problem", "After N logs", "Add problem", "Add step", "Launch test", "bad signature in batch, rejected at verify", "low bandwidth on path to main", "restart sidecar", "batch"} {
+	for _, label := range []string{"Audit log demo", "Delivery", "Failover", "Loss", "Missing sequences", "Via main", "Every Nth problem", "After N logs", "Add problem", "Add step", "Launch test", "batch", `href="/static/style.css"`, `src="/static/app.js"`} {
 		if !bytes.Contains([]byte(body), []byte(label)) {
 			t.Fatalf("page missing %s", label)
 		}
+	}
+}
+
+func TestEmbeddedPageAssets(t *testing.T) {
+	handler := (&Server{}).Handler()
+	for _, tc := range []struct {
+		path        string
+		contentType string
+		content     []byte
+	}{
+		{path: "/", contentType: "text/html", content: pageHTML},
+		{path: "/static/style.css", contentType: "text/css"},
+		{path: "/static/app.js", contentType: "text/javascript"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			want := tc.content
+			if want == nil {
+				var err error
+				want, err = pageAssets.ReadFile(tc.path[1:])
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, tc.path, nil))
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status %d: %s", rr.Code, rr.Body.String())
+			}
+			contentType, _, err := mime.ParseMediaType(rr.Header().Get("Content-Type"))
+			if err != nil || contentType != tc.contentType {
+				t.Fatalf("Content-Type %q, want %q", rr.Header().Get("Content-Type"), tc.contentType)
+			}
+			if len(want) == 0 || !bytes.Equal(rr.Body.Bytes(), want) {
+				t.Fatal("response does not match embedded file")
+			}
+		})
+	}
+}
+
+func TestMissingPageAssets(t *testing.T) {
+	handler := (&Server{}).Handler()
+	for _, path := range []string{"/missing", "/static/missing.js", "/static/index.html", "/static/page.go"} {
+		t.Run(path, func(t *testing.T) {
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
+			if rr.Code != http.StatusNotFound {
+				t.Fatalf("status %d, want 404", rr.Code)
+			}
+		})
 	}
 }
 

@@ -53,6 +53,9 @@ powershell -File audit-loss/scripts/audit-loss.ps1 malformed
 
 ## Tests without Docker
 
+The UI sources are in `internal/ui/static/` (`index.html`, `style.css`, and `app.js`). Go embeds them in the UI binary with `go:embed`; no
+frontend build or runtime files are needed. Rebuild the binary or Docker image after changing these files.
+
 ```powershell
 cd audit-loss
 go test ./...

@@ -75,6 +75,9 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("GET /", s.page)
+	assets := http.FileServerFS(pageAssets)
+	mux.Handle("GET /static/style.css", assets)
+	mux.Handle("GET /static/app.js", assets)
 	mux.HandleFunc("GET /api/scenarios", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, Scenarios())
 	})
