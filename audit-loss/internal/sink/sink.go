@@ -6,10 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"net/http"
 	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -115,6 +115,16 @@ func (s *Store) ingest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	valid := true
+	otlpjson.Walk(doc, func(rec map[string]any) {
+		if !validRunID(otlpjson.GetAttr(rec, "demo.run_id")) {
+			valid = false
+		}
+	})
+	if !valid {
+		http.Error(w, "invalid run_id", http.StatusBadRequest)
+		return
+	}
 	slow, stall := injectHolds(doc)
 	if slow {
 		time.Sleep(400 * time.Millisecond)
@@ -164,12 +174,13 @@ func injectHolds(doc map[string]any) (slow bool, stall bool) {
 func (s *Store) save(runID string, seq int, collector string, latency float64, text string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st := s.state(runID)
-	path := filepath.Join(s.Dir, runID, strconv.Itoa(seq)+".txt")
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir, err := s.openRun(runID, true)
+	if err != nil {
 		return
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	defer func() { _ = dir.Close() }()
+	st := s.state(runID)
+	f, err := dir.OpenFile(strconv.Itoa(seq)+".txt", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		st.duplicates++
 		_ = s.writeMeta(runID, st)
@@ -188,7 +199,7 @@ func (s *Store) rejected(w http.ResponseWriter, r *http.Request) {
 		RunID    string `json:"run_id"`
 		Sequence int    `json:"sequence"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.RunID == "" {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !validRunID(body.RunID) {
 		http.Error(w, "bad rejection", http.StatusBadRequest)
 		return
 	}
@@ -202,18 +213,26 @@ func (s *Store) rejected(w http.ResponseWriter, r *http.Request) {
 
 func (s *Store) stats(w http.ResponseWriter, r *http.Request) {
 	runID := r.URL.Query().Get("run_id")
-	if runID == "" {
-		http.Error(w, "run_id is required", http.StatusBadRequest)
+	if !validRunID(runID) {
+		http.Error(w, "invalid run_id", http.StatusBadRequest)
 		return
 	}
+	dir, err := s.openRun(runID, true)
+	if err != nil {
+		http.Error(w, "cannot open run directory", http.StatusInternalServerError)
+		return
+	}
+	defer func() { _ = dir.Close() }()
 	s.refreshSpammer(runID)
 	s.mu.Lock()
 	st := s.state(runID)
 	out := s.compute(runID, st)
 	s.mu.Unlock()
 	raw, _ := json.MarshalIndent(out, "", "  ")
-	_ = os.MkdirAll(filepath.Join(s.Dir, runID), 0o755)
-	_ = os.WriteFile(filepath.Join(s.Dir, runID, "summary.json"), raw, 0o644)
+	if err := dir.WriteFile("summary.json", raw, 0o644); err != nil {
+		http.Error(w, "cannot write summary", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(append(raw, '\n'))
 }
@@ -348,8 +367,12 @@ func (s *Store) state(runID string) *runState {
 }
 
 func (s *Store) load(runID string, st *runState) {
-	dir := filepath.Join(s.Dir, runID)
-	entries, err := os.ReadDir(dir)
+	dir, err := s.openRun(runID, false)
+	if err != nil {
+		return
+	}
+	defer func() { _ = dir.Close() }()
+	entries, err := fs.ReadDir(dir.FS(), ".")
 	if err != nil {
 		return
 	}
@@ -362,7 +385,7 @@ func (s *Store) load(runID string, st *runState) {
 		if err != nil {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(dir, name))
+		raw, err := dir.ReadFile(name)
 		if err != nil {
 			continue
 		}
@@ -372,7 +395,7 @@ func (s *Store) load(runID string, st *runState) {
 			st.latency[seq] = lat
 		}
 	}
-	metaRaw, err := os.ReadFile(filepath.Join(dir, "meta.json"))
+	metaRaw, err := dir.ReadFile("meta.json")
 	if err != nil {
 		return
 	}
@@ -394,11 +417,47 @@ func (s *Store) writeMeta(runID string, st *runState) error {
 	if err != nil {
 		return err
 	}
-	dir := filepath.Join(s.Dir, runID)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	dir, err := s.openRun(runID, true)
+	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, "meta.json"), raw, 0o644)
+	defer func() { _ = dir.Close() }()
+	return dir.WriteFile("meta.json", raw, 0o644)
+}
+
+// Run IDs are identifiers, not paths. Keep this check at the HTTP boundaries
+// and at the filesystem boundary so internal callers cannot bypass it.
+func validRunID(runID string) bool {
+	if len(runID) == 0 || len(runID) > 128 {
+		return false
+	}
+	for _, c := range runID {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '-', c == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Store) openRun(runID string, create bool) (*os.Root, error) {
+	if !validRunID(runID) {
+		return nil, fmt.Errorf("invalid run_id")
+	}
+	root, err := os.OpenRoot(s.Dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	if create {
+		if err := root.Mkdir(runID, 0o755); err != nil && !os.IsExist(err) {
+			return nil, err
+		}
+	}
+	// Both opening the run directory and accessing its files are rooted, so
+	// pre-existing or concurrently replaced symlinks cannot escape the store.
+	return root.OpenRoot(runID)
 }
 
 func recordText(seq int, scenario, collector, emit string, recv time.Time, latency float64, body string) string {
